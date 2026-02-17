@@ -49,8 +49,14 @@ proc add(db: DbConn, url: string, title: string = "") =
     displayTitle = fetchTitle(url)
     if displayTitle == "":
       displayTitle = url
+  # New items go to the bottom of the list (1 second before current min sort_at)
+  let minSort = db.getValue(sql"SELECT MIN(sort_at) FROM items WHERE read_at IS NULL")
+  let sortAt = if minSort == "":
+    now
+  else:
+    (parse(minSort, "yyyy-MM-dd HH:mm:ss") - initDuration(seconds = 1)).format("yyyy-MM-dd HH:mm:ss")
   db.exec(sql"INSERT INTO items (url, title, added_at, sort_at) VALUES (?, ?, ?, ?)",
-          url, displayTitle, now, now)
+          url, displayTitle, now, sortAt)
   echo fmt"✓ Added: {displayTitle}"
 
 proc getActiveRows(db: DbConn): seq[Row] =
@@ -190,6 +196,7 @@ proc bot(db: DbConn, indexStr: string) =
   echo fmt"⬇ Moved to bottom: {row[2]}"
 
 const NoteName = "Reading List"
+const RemindersListName = "Reading List"
 
 proc escapeAppleScript(s: string): string =
   ## Escape a string for embedding in AppleScript
@@ -235,6 +242,87 @@ proc sync(db: DbConn) =
     echo "✗ Failed to sync to Apple Notes"
     echo output.strip()
 
+proc pull(db: DbConn) =
+  ## Pull URLs from Apple Reminders "Reading List" list
+  # Fetch all uncompleted reminders, then mark them completed
+  let fetchScript =
+    "tell application \"Reminders\"\n" &
+    "  try\n" &
+    "    set rlList to list \"" & RemindersListName & "\"\n" &
+    "  on error\n" &
+    "    return \"NO_LIST\"\n" &
+    "  end try\n" &
+    "  set rems to (reminders of rlList whose completed is false)\n" &
+    "  set ids to {}\n" &
+    "  set output to \"\"\n" &
+    "  repeat with r in rems\n" &
+    "    set n to name of r\n" &
+    "    set b to body of r\n" &
+    "    set output to output & n & \"\\t\" & b & \"\\n\"\n" &
+    "    set end of ids to id of r\n" &
+    "  end repeat\n" &
+    "  repeat with rid in ids\n" &
+    "    set completed of (first reminder of rlList whose id is rid) to true\n" &
+    "  end repeat\n" &
+    "  return output\n" &
+    "end tell"
+
+  let (output, exitCode) = execCmdEx("osascript -e " & quoteShell(fetchScript))
+  if exitCode != 0:
+    echo "✗ Failed to read Reminders"
+    echo output.strip()
+    return
+
+  if output.strip() == "NO_LIST":
+    echo "✗ No \"" & RemindersListName & "\" list found in Reminders"
+    echo "  Create it in Reminders, then share URLs to it from your phone"
+    return
+
+  # Parse and add URLs
+  var items: seq[(string, string)] = @[]  # (url, title)
+  for line in output.strip().splitLines():
+    if line.strip() == "": continue
+    let parts = line.split("\t", 1)
+    let name = parts[0].strip()
+    let rawBody = if parts.len > 1: parts[1].strip() else: ""
+    let body = if rawBody == "missing value": "" else: rawBody
+    # Figure out which field has the URL and which has the title
+    var url = ""
+    var title = ""
+    if body.startsWith("http://") or body.startsWith("https://"):
+      # Shortcut put URL in body, title in name
+      url = body
+      title = name
+    elif name.startsWith("http://") or name.startsWith("https://"):
+      # URL is the name, no separate title
+      url = name
+    else:
+      # Search both fields for a URL
+      for word in body.split():
+        if word.startsWith("http://") or word.startsWith("https://"):
+          url = word
+          title = name
+          break
+      if url == "":
+        for word in name.split():
+          if word.startsWith("http://") or word.startsWith("https://"):
+            url = word
+            break
+    if url != "":
+      items.add((url, title))
+    else:
+      echo "⚠ Skipping (no URL found): " & name
+
+  if items.len == 0:
+    echo "📋 No new URLs in Reminders"
+    return
+
+  # Add each item
+  for (url, title) in items:
+    add(db, url, title)
+
+  echo "📋 Pulled " & $items.len & " items from Reminders"
+
 proc printHelp() =
   echo """
 rl — a tiny reading list manager
@@ -248,6 +336,7 @@ Usage:
   rl top <id>             Move item to top of list
   rl bot <id>             Move item to bottom of list
   rl sync                 Sync reading list to Apple Notes
+  rl pull                 Pull URLs from Apple Reminders
   rl help                 Show this help"""
 
 proc main() =
@@ -299,6 +388,8 @@ proc main() =
       echo "Usage: rl bot <id>"
       return
     bot(db, args[1])
+  of "pull":
+    pull(db)
   of "sync":
     sync(db)
   of "help", "--help", "-h":
